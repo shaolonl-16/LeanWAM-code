@@ -1,0 +1,22 @@
+# Benchmark roots are selected explicitly by the launcher; see README.
+numpy==2.2.6
+mujoco==3.3.2
+robosuite==1.4.0
+gym==0.25.2
+bddl==1.0.1
+imageio==2.37.0
+imageio-ffmpeg==0.6.0
+websockets==16.1.1
+msgpack==1.2.2
+tyro==1.0.16
+omegaconf==2.3.1
+Pillow>=10
+opencv-python==5.0.0.93
+Wand==0.7.2
+scikit-image==0.25.2
+easydict==1.9
+cloudpickle==3.1.2
+PyOpenGL==3.1.10
+termcolor==2.5.0
+PyYAML==6.0.3
+tqdm==4.66.5

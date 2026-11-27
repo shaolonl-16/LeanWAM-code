@@ -1,0 +1,126 @@
+stage: 1
+seed: 42
+run:
+  name: libero_stage1
+  output_root: outputs
+  wandb_project: null
+  wandb_entity: null
+assets:
+  qwen: null
+  dino: null
+  cosmos: null
+  vggt: null
+  stage1_checkpoint: null
+  stage2_checkpoint: null
+data:
+  root: null
+  mixture: libero_all
+  batch_size: 32
+  workers: 4
+  cache:
+    stage1: null
+    stage2: null
+  teacher_horizon: 32
+  image_size:
+  - 224
+  - 224
+future_extractor:
+  latent_channels: 384
+  hidden_size: 1024
+  num_layers: 18
+  num_heads: 16
+  ffn_dim: 4096
+  code_dim: 32
+  gradient_checkpointing: false
+  memory_grid_size:
+  - 8
+  - 8
+  predictive_tokens: 32
+video_model:
+  image_size: 224
+  semantic_layer: 8
+  geometric_layer: 13
+  world_layer: 17
+  teacher_noise: 0.75
+  cache_noise_seed: 42
+  noise_shift: 5.0
+  gradient_checkpointing: false
+action_expert:
+  hidden_size: 1024
+  add_pos_embed: true
+  max_seq_len: 1024
+  action_dim: 7
+  state_dim: 8
+  repeated_diffusion_steps: 1
+  noise_beta_alpha: 1.5
+  noise_beta_beta: 1.0
+  noise_s: 0.999
+  num_timestep_buckets: 1000
+  num_inference_timesteps: 10
+  action_horizon: 32
+  num_layers: 16
+  diffusion:
+    dropout: 0.1
+    final_dropout: true
+    attention_head_dim: 64
+  stage1_num_layers: 16
+training:
+  num_train_epochs: 30
+  warmup_ratio: 0.02
+  save_after_epochs: 10
+  save_interval_epochs: 5
+  learning_rate:
+    base: 0.0003
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr:
+      base: 2.0e-05
+  logging_frequency: 10
+  log_loss_grad_norm: true
+  loss_grad_norm_interval: 0
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas:
+    - 0.9
+    - 0.99
+    eps: 1.0e-08
+    weight_decay: 0.0
+  gradient_checkpointing: true
+inference:
+  backend: pytorch
+  seed: null
+  execution_horizon: 10
+  unnorm_key: franka
+  qwen_dino_parallel: false
+  cuda_graph: false
+  compile_action: false
+  compact_action_kv: false
+evaluation:
+  benchmark: libero
+  checkpoint_dir: null
+  libero:
+    checkpoint_epoch: 35
+    execution_horizon: 12
+  libero_plus:
+    checkpoint_epoch: 30
+    execution_horizon: 10
+  gpus: "0"
+  base_port: 12595
+  suites:
+  - libero_spatial
+  - libero_object
+  - libero_goal
+  - libero_10
+  policy_python: null
+  benchmark_python: null
+  libero_home: null
+  libero_plus_home: null
+  libero_config: null
+  libero_plus_config: null
+losses:
+  action: 1.0
+  video: 1.0
+  semantic: 0.1
+  geometric: 0.1

@@ -1,0 +1,444 @@
+"""
+metrics.py
+
+Utility classes defining a Metrics container and multiple Trackers to enable model/stage-specific logging to various
+endpoints (e.g., JSONL local logs, Weights & Biases).
+"""
+
+from typing import Tuple
+import math
+import re
+import json
+import numpy as np
+import torch
+import torch.distributed as dist
+from transformers import get_scheduler
+from accelerate.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def _dist_rank() -> int:
+    return dist.get_rank() if dist.is_initialized() else 0
+
+
+def normalize_dotlist_args(args):
+    """Convert ['--x.y', 'val'] and ['--flag'] → ['x.y=val', 'flag=true']"""
+    normalized = []
+    skip = False
+    for i in range(len(args)):
+        if skip:
+            skip = False
+            continue
+        arg = args[i]
+        if arg.startswith("--"):
+            key = arg.lstrip("-")
+            if "=" in key:
+                normalized.append(key)
+            elif i + 1 < len(args) and (not args[i + 1].startswith("--")):
+                normalized.append(f"{key}={args[i + 1]}")
+                skip = True
+            else:
+                normalized.append(f"{key}=true")
+        else:
+            pass
+    return normalized
+
+
+def setup_optimizer_and_scheduler(
+    model, cfg
+) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler._LRScheduler]:
+    """Build AdamW optimizer + LR scheduler from cfg.trainer."""
+    param_groups = build_param_lr_groups(model=model, cfg=cfg)
+    fused_available = torch.cuda.is_available()
+    optimizer = torch.optim.AdamW(
+        param_groups,
+        lr=cfg.trainer.learning_rate.base,
+        betas=tuple(cfg.trainer.optimizer.betas),
+        weight_decay=cfg.trainer.optimizer.weight_decay,
+        eps=cfg.trainer.optimizer.eps,
+        fused=fused_available,
+    )
+    if dist.is_initialized() and dist.get_rank() == 0:
+        for group in optimizer.param_groups:
+            logger.info(f"LR Group {group['name']}: lr={group['lr']}, num_params={len(group['params'])}")
+    lr_scheduler = build_lr_scheduler(optimizer=optimizer, cfg=cfg)
+    return (optimizer, lr_scheduler)
+
+
+def build_lr_scheduler(optimizer, cfg):
+    """Build a scheduler, including group-specific absolute cosine LR floors."""
+    scheduler_name = str(cfg.trainer.lr_scheduler_type)
+    sched_kwargs = {k: v for k, v in cfg.trainer.scheduler_specific_kwargs.items()}
+    min_lr_spec = sched_kwargs.get("min_lr", None)
+    if scheduler_name != "cosine_with_min_lr" or not hasattr(min_lr_spec, "items"):
+        return get_scheduler(
+            name=scheduler_name,
+            optimizer=optimizer,
+            num_warmup_steps=cfg.trainer.num_warmup_steps,
+            num_training_steps=cfg.trainer.max_train_steps,
+            scheduler_specific_kwargs=sched_kwargs,
+        )
+    if "min_lr_rate" in sched_kwargs:
+        raise ValueError("Use either a group-specific min_lr mapping or min_lr_rate, not both.")
+    min_lr_by_group = {str(k): float(v) for k, v in min_lr_spec.items()}
+    valid_names = {str(group.get("name", f"group_{i}")) for i, group in enumerate(optimizer.param_groups)}
+    declared_names = {str(name) for name, _ in cfg.trainer.learning_rate.items()}
+    unknown_names = set(min_lr_by_group) - valid_names - declared_names - {"default"}
+    if unknown_names:
+        raise ValueError(
+            f"scheduler_specific_kwargs.min_lr contains unknown optimizer groups: {sorted(unknown_names)}; valid groups are {sorted(valid_names)}"
+        )
+    num_warmup_steps = int(cfg.trainer.num_warmup_steps)
+    num_training_steps = int(cfg.trainer.max_train_steps)
+    if num_training_steps <= 0:
+        raise ValueError("trainer.max_train_steps must be positive")
+    num_cycles = float(sched_kwargs.get("num_cycles", 0.5))
+    lr_lambdas = []
+    for i, group in enumerate(optimizer.param_groups):
+        group_name = str(group.get("name", f"group_{i}"))
+        initial_lr = float(group["lr"])
+        min_lr = float(min_lr_by_group.get(group_name, min_lr_by_group.get("default", 0.0)))
+        if not 0.0 <= min_lr <= initial_lr:
+            raise ValueError(f"min_lr for group {group_name!r} must be in [0, {initial_lr}], got {min_lr}")
+        min_lr_ratio = min_lr / initial_lr if initial_lr > 0 else 0.0
+
+        def lr_lambda(current_step, *, floor=min_lr_ratio):
+            if current_step < num_warmup_steps:
+                return float(current_step) / float(max(1, num_warmup_steps))
+            progress = float(current_step - num_warmup_steps) / float(
+                max(1, num_training_steps - num_warmup_steps)
+            )
+            progress = min(max(progress, 0.0), 1.0)
+            cosine = max(0.0, 0.5 * (1.0 + math.cos(2.0 * math.pi * num_cycles * progress)))
+            return floor + (1.0 - floor) * cosine
+
+        lr_lambdas.append(lr_lambda)
+        if dist.is_initialized() and dist.get_rank() == 0:
+            logger.info("LR floor for group %s: %.8g", group_name, min_lr)
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambdas)
+
+
+def build_param_lr_groups(model, cfg):
+    """build multiple param groups based on cfg.trainer.learning_rate."""
+    lr_cfg = cfg.trainer.learning_rate
+    base_lr = lr_cfg.get("base", 0.0001)
+    freeze_modules = cfg.trainer.get("freeze_modules", "")
+    if not isinstance(freeze_modules, str):
+        freeze_modules = ""
+    freeze_patterns = [p.strip() for p in freeze_modules.split(",") if p.strip()]
+    used_params = set()
+    frozen_params = set()
+    param_groups = []
+    for freeze_path in freeze_patterns:
+        module = model
+        try:
+            for attr in freeze_path.split("."):
+                module = getattr(module, attr)
+            frozen_params.update((id(p) for p in module.parameters()))
+        except AttributeError:
+            print(f"⚠️ freeze module path does not exist: {freeze_path}")
+            continue
+    for module_name, lr in lr_cfg.items():
+        if module_name == "base":
+            continue
+        module = model
+        try:
+            for attr in module_name.split("."):
+                module = getattr(module, attr)
+            params = [p for p in module.parameters() if p.requires_grad and id(p) not in frozen_params]
+            if params:
+                param_groups.append({"params": params, "lr": lr, "name": module_name})
+                used_params.update((id(p) for p in params))
+        except AttributeError:
+            ReferenceError(f"⚠️ module path `{module_name}` not found in vla")
+    other_params = [
+        p
+        for p in model.parameters()
+        if p.requires_grad and id(p) not in used_params and (id(p) not in frozen_params)
+    ]
+    if other_params:
+        param_groups.append({"params": other_params, "lr": base_lr, "name": "base"})
+    return param_groups
+
+
+import torch.distributed as dist
+
+
+def only_main_process(func):
+    """decorator: only run in main process (rank=0)"""
+
+    def wrapper(*args, **kwargs):
+        if dist.is_initialized() and dist.get_rank() != 0:
+            return None
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
+from torchvision.ops import box_iou
+from PIL import Image
+
+
+def resize_images(images, target_size=(224, 224)):
+    """recursively resize all images in the nested list."""
+    if isinstance(images, Image.Image):
+        return images.resize(target_size)
+    elif isinstance(images, list):
+        return [resize_images(img, target_size) for img in images]
+    else:
+        raise ValueError("Unsupported image type or structure.")
+
+
+import torch.distributed as dist
+
+
+class TrainerUtils:
+
+    @staticmethod
+    def freeze_backbones(model, freeze_modules=""):
+        """directly freeze the specified submodules based on the relative module path list (patterns), no longer recursively find all submodule names:"""
+        frozen = []
+        print("#" * 30)
+        print(freeze_modules)
+        if freeze_modules and type(freeze_modules) == str:
+            patterns = [p.strip() for p in freeze_modules.split(",") if p.strip()] if freeze_modules else []
+            for path in patterns:
+                attrs = path.split(".")
+                module = model
+                try:
+                    for attr in attrs:
+                        module = getattr(module, attr)
+                    for param in module.parameters():
+                        param.requires_grad = False
+                    frozen.append(path)
+                except AttributeError:
+                    print(f"⚠️ module path does not exist, cannot freeze: {path}")
+                    continue
+        if _dist_rank() == 0:
+            print(f"🔒 Frozen modules with re pattern: {frozen}")
+        return model
+
+    @staticmethod
+    def print_trainable_parameters(model):
+        """print the total number of parameters and trainable parameters of the model"""
+        if _dist_rank() != 0:
+            return
+        print("📊 model parameter statistics:")
+        num_params = sum((p.numel() for p in model.parameters()))
+        num_trainable_params = sum((p.numel() for p in model.parameters() if p.requires_grad))
+        print(
+            f"# Parameters (in millions): {num_params / 10 ** 6:.3f} Total, {num_trainable_params / 10 ** 6:.3f} Trainable"
+        )
+        return (num_params, num_trainable_params)
+
+    @staticmethod
+    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None):
+        """load checkpoint:"""
+        if not checkpoint_path:
+            return []
+        if _dist_rank() == 0:
+            print(f"📦 loading checkpoint: {checkpoint_path}")
+        try:
+            if _is_safetensors_path(checkpoint_path):
+                from safetensors.torch import load_file
+
+                checkpoint = load_file(checkpoint_path)
+            else:
+                checkpoint = torch.load(checkpoint_path, map_location="cpu")
+        except Exception as e:
+            raise RuntimeError(f"❌ loading checkpoint failed: {e}")
+        loaded_modules = []
+        if reload_modules:
+            module_paths = [p.strip() for p in reload_modules.split(",") if p.strip()]
+            for path in module_paths:
+                reload_modules = path.split(".")
+                module = model
+                try:
+                    for module_name in reload_modules:
+                        module = getattr(module, module_name)
+                    prefix = path + "."
+                    sub_state_dict = {
+                        k[len(prefix) :]: v for k, v in checkpoint.items() if k.startswith(prefix)
+                    }
+                    if sub_state_dict:
+                        module.load_state_dict(sub_state_dict, strict=True)
+                        if _dist_rank() == 0:
+                            print(f"✅ parameters loaded to module '{path}'")
+                        loaded_modules.append(path)
+                    else:
+                        print(f"⚠️ parameters not found in checkpoint '{path}'")
+                except AttributeError:
+                    print(f"❌ cannot find module path: {path}")
+        else:
+            try:
+                model.load_state_dict(checkpoint, strict=True)
+                if _dist_rank() == 0:
+                    print("✅ loaded <full_model> model parameters")
+                loaded_modules = ["<full_model>"]
+            except Exception as e:
+                raise RuntimeError(f"❌ loading full model failed: {e}")
+        return model
+
+    @staticmethod
+    def print_freeze_status(model):
+        """print the freezing status of each parameter in the model"""
+        for name, param in model.named_parameters():
+            status = "Frozen" if not param.requires_grad else "Trainable"
+            print(f"{name:60s}  |  {status}")
+
+    @staticmethod
+    def setup_distributed_training(accelerator, *components):
+        """use Accelerator to prepare distributed training components"""
+        prepared_components = accelerator.prepare(*components)
+        return prepared_components
+
+    @staticmethod
+    def euclidean_distance(predicted: np.ndarray, ground_truth: np.ndarray) -> float:
+        return np.linalg.norm(predicted - ground_truth)
+
+    @staticmethod
+    def _reset_dataloader(dataloader, epoch_counter):
+        """safe reset dataloader iterator"""
+        epoch_counter += 1
+        if hasattr(dataloader, "sampler") and callable(getattr(dataloader.sampler, "set_epoch", None)):
+            dataloader.sampler.set_epoch(epoch_counter)
+        return (iter(dataloader), epoch_counter)
+
+    @staticmethod
+    def compute_grad_angle_with_stats(
+        grads_a: list[torch.Tensor], grads_v: list[torch.Tensor]
+    ) -> Tuple[float, float]:
+        """compute the cosine angle between two groups of gradient vectors (degrees), and calculate the average angle and variance."""
+        angle_degs = []
+        grads_action = grads_a[0]
+        grads_action = grads_action[:32, :7]
+        grads_vl = grads_v[0]
+        grads_vl = grads_vl[:32, :7]
+        for g_a, g_v in zip(grads_action, grads_vl):
+            dot = torch.sum(g_a * g_v)
+            norm_a_sq = torch.sum(g_a * g_a)
+            norm_v_sq = torch.sum(g_v * g_v)
+            norm_a = torch.sqrt(norm_a_sq + 1e-16)
+            norm_v = torch.sqrt(norm_v_sq + 1e-16)
+            cos_sim = (dot / (norm_a * norm_v)).clamp(-1.0, 1.0)
+            angle_rad = torch.acos(cos_sim)
+            angle_deg = angle_rad * (180.0 / torch.pi)
+            angle_degs.append(angle_deg.item())
+        angle_degs_tensor = torch.tensor(angle_degs)
+        mean_angle_deg = torch.mean(angle_degs_tensor).item()
+        angle_variance = torch.sqrt(torch.var(angle_degs_tensor)).item()
+        return (mean_angle_deg, angle_variance)
+
+    @staticmethod
+    def pcgrad_project(grads_a: list[torch.Tensor], grads_v: list[torch.Tensor]) -> list[torch.Tensor]:
+        """apply PCGrad projection to the second group of gradients grads_v, suppress negative transfer between grads_a and grads_v"""
+        dot, norm_a_sq = (0.0, 0.0)
+        for g_a, g_v in zip(grads_a, grads_v):
+            dot += torch.sum(g_a * g_v)
+            norm_a_sq += torch.sum(g_a * g_a)
+        if dot < 0:
+            coeff = dot / (norm_a_sq + 1e-06)
+            grads_v = [g_v - coeff * g_a for g_a, g_v in zip(grads_a, grads_v)]
+        return grads_v
+
+    @staticmethod
+    def eval_qwenpi(qwenpi, dataloader, num_batches=20):
+        """evaluate QwenQFormerDiT model, compute IoU and action distance."""
+        iou_scores = []
+        action_distances = []
+        count = 0
+        dataset_iter = iter(dataloader)
+        while count < num_batches:
+            try:
+                batch_samples = next(dataset_iter)
+                count += 1
+            except StopIteration:
+                break
+            images = [example["image"] for example in batch_samples]
+            instructions = [example["lang"] for example in batch_samples]
+            actions = [example["action"] for example in batch_samples]
+            solutions = [example["solution"] for example in batch_samples]
+            predicted_solutions, normalized_actions = qwenpi.predict_action_withCoT(
+                images=images, instructions=instructions, use_ddim=False, num_ddim_steps=20
+            )
+            parsed_solutions = []
+            for solution in predicted_solutions:
+                parsed_solution = TrainerUtils.extract_json_from_string(solution)
+                parsed_solutions.append(parsed_solution)
+            for pred_dict, gt_dict in zip(parsed_solutions, solutions):
+                pred_pick_bbox = torch.tensor(pred_dict["pick"]["bbox_2d"], dtype=torch.float32).unsqueeze(0)
+                gt_pick_bbox = torch.tensor(gt_dict["pick"]["bbox_2d"], dtype=torch.float32).unsqueeze(0)
+                pred_place_bbox = torch.tensor(pred_dict["place"]["bbox_2d"], dtype=torch.float32).unsqueeze(
+                    0
+                )
+                gt_place_bbox = torch.tensor(gt_dict["place"]["bbox_2d"], dtype=torch.float32).unsqueeze(0)
+                pick_iou = box_iou(pred_pick_bbox, gt_pick_bbox).item()
+                place_iou = box_iou(pred_place_bbox, gt_place_bbox).item()
+                iou_scores.append({"pick_iou": pick_iou, "place_iou": place_iou})
+            actions = np.array(actions)
+            num_pots = np.prod(actions.shape)
+            action_distance = TrainerUtils.euclidean_distance(normalized_actions, actions)
+            average_action_distance = action_distance / num_pots
+            action_distances.append(average_action_distance)
+        avg_action_distance = np.mean(action_distances)
+        return {"iou_scores": iou_scores, "average_action_distance": avg_action_distance}
+
+    @staticmethod
+    def extract_json_from_string(input_string):
+        """extract valid JSON part from string and convert to dictionary."""
+        json_match = re.search("{.*}", input_string, re.DOTALL)
+        if json_match:
+            json_str = json_match.group(0)
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError as e:
+                print(f"JSON decode failed: {e}")
+                return None
+        else:
+            print("No valid JSON part found")
+            return None
+
+    def _get_latest_checkpoint(self, checkpoint_dir):
+        """Find the latest checkpoint in the directory based on step number."""
+        if not os.path.exists(checkpoint_dir):
+            self.accelerator.print(f"No checkpoint directory found at {checkpoint_dir}")
+            return (None, 0)
+        checkpoints = [
+            f
+            for f in os.listdir(checkpoint_dir)
+            if re.match("steps_(\\d+)_(?:pytorch_model\\.pt|model\\.safetensors)$", f)
+            and os.path.isfile(os.path.join(checkpoint_dir, f))
+        ]
+        if not checkpoints:
+            self.accelerator.print(f"No checkpoints found in {checkpoint_dir}")
+            return (None, 0)
+        try:
+            checkpoints_with_steps = [
+                (
+                    ckpt,
+                    int(re.search("steps_(\\d+)_(?:pytorch_model\\.pt|model\\.safetensors)$", ckpt).group(1)),
+                )
+                for ckpt in checkpoints
+            ]
+        except AttributeError as e:
+            self.accelerator.print(f"Error parsing checkpoint filenames: {e}")
+            return (None, 0)
+        checkpoints_with_steps.sort(key=lambda x: x[1])
+        latest_checkpoint, completed_steps = checkpoints_with_steps[-1]
+        latest_checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
+        self.accelerator.print(f"Latest checkpoint found: {latest_checkpoint_path}")
+        return (latest_checkpoint_path, completed_steps)
+
+
+import os
+
+
+def is_main_process():
+    rank = int(os.environ.get("RANK", 0))
+    return rank == 0
+
+
+def _is_safetensors_path(path):
+    """Check if a path refers to a safetensors file."""
+    return str(path).endswith(".safetensors")

@@ -1,0 +1,20 @@
+# Install PyTorch/CUDA separately as shown in README.
+numpy==1.26.4
+transformers==5.3.0
+diffusers==0.39.0
+accelerate==1.5.2
+omegaconf==2.3.1
+Pillow==12.3.0
+einops==0.8.2
+pandas==2.3.3
+pyarrow==14.0.1
+pydantic==2.10.6
+numpydantic==1.6.9
+av==12.3.0
+tqdm==4.70.0
+safetensors==0.8.0
+huggingface-hub==1.32.0
+rich==15.0.0
+websockets==16.1.1
+msgpack==1.2.2
+fla-core==0.4.2

@@ -1,0 +1,4 @@
+-r torch.txt
+jax[cuda12]==0.6.2
+jaxlib==0.6.2
+torchax==0.0.14

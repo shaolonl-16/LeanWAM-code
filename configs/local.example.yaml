@@ -1,0 +1,26 @@
+# Copy to local.yaml (ignored by Git). Use absolute paths for assets and datasets.
+run:
+  wandb_project: null
+  wandb_entity: null
+assets:
+  qwen: null
+  dino: null
+  cosmos: null
+  vggt: null
+  stage1_checkpoint: null
+  stage2_checkpoint: null
+data:
+  root: null
+  cache:
+    stage1: null
+    stage2: null
+evaluation:
+  # Training output containing config.yaml, dataset_statistics.json and checkpoints/.
+  # If unset, evaluate uses the run containing assets.stage2_checkpoint, or run.output_root/run.name.
+  checkpoint_dir: null
+  policy_python: null
+  benchmark_python: null
+  libero_home: null
+  libero_plus_home: null
+  libero_config: null
+  libero_plus_config: null
