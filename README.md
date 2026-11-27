@@ -83,7 +83,7 @@ Set `assets.stage2_checkpoint` to your trained `.pt` file. Keep `config.yaml` an
 ```bash
 # input.npz: uint8 RGB head/wrist images, scalar instruction string, float32 state[8]
 leanwam infer --input input.npz --output outputs/actions.npy
-leanwam serve --port 10095
+leanwam serve
 ```
 
 PyTorch is the default backend. Optional acceleration settings are `inference.qwen_dino_parallel`, `cuda_graph`, `compile_action` and `compact_action_kv`; enable them in `local.yaml` or with `--set inference.<option>=true`.
@@ -101,7 +101,7 @@ pip install -r requirements/jax.txt
 pip install -e . --no-deps
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 leanwam infer --backend jax --input input.npz --output outputs/actions_jax.npy
-leanwam serve --backend jax --port 10095
+leanwam serve --backend jax
 ```
 
 For evaluation, set `evaluation.policy_python` to this environment's Python and add `--backend jax`. The first inference call compiles the model.
